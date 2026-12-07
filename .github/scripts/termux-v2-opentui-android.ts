@@ -4,7 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-const OPENTUI_ANDROID_PATCH = "opencode-termux-android-v6-target-libc"
+const OPENTUI_ANDROID_PATCH = "opencode-termux-android-v7-shared-only"
 if (process.argv[2] === "--patch-only") {
   const file = process.argv[3]
   if (!file) throw new Error("Usage: opentui-android.ts --patch-only <build.zig>")
@@ -329,6 +329,11 @@ ${abiImport}`
             }
         },`
   const libraries = "    return .{ shared, static };"
+  const installLibraries = "    for (createLibraries(b, target, optimize, build_options, macos_sdk_path)) |lib| {"
+  // Bun's FFI loads libopentui.so. The static archive additionally bundles
+  // desktop libc++, whose probe cannot link against Android's NDK sysroot.
+  const installShared = `${installLibraries}
+        if (target.result.abi == .android and lib.isStaticLibrary()) continue;`
   // Global --libc also configures Zig's host build executable. Apply the NDK
   // descriptor only to the two cross-compiled artifacts.
   const targetLibc = `    if (target.result.abi == .android) {
@@ -338,6 +343,7 @@ ${abiImport}`
     }
 ${libraries}`
   if (original.split(libraries).length !== 2) throw new Error("Cannot configure OpenTUI target libc")
+  if (original.split(installLibraries).length !== 2) throw new Error("Cannot select the OpenTUI Android shared library")
   if (!original.includes(pathsBefore)) throw new Error("Cannot add OpenTUI Android path storage")
   if (!original.includes(optionsBefore)) throw new Error("Cannot add OpenTUI Android build options")
   if (!original.includes(translatedBefore)) throw new Error("Cannot patch OpenTUI Android C translation includes")
@@ -351,6 +357,7 @@ ${libraries}`
       .replace(translatedBefore, translatedAfter)
       .replace(abiImport, abiImportAfter)
       .replace(libraries, targetLibc)
+      .replace(installLibraries, installShared)
       .replace(before, after),
   )
 }

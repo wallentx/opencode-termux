@@ -43,6 +43,14 @@ fn addNativeAudioDependencies(b: *std.Build, module: *std.Build.Module, target: 
 fn createLibraries() [2]*std.Build.Step.Compile {
     return .{ shared, static };
 }
+fn buildTarget() void {
+    for (createLibraries(b, target, optimize, build_options, macos_sdk_path)) |lib| {
+        const windows = target.result.os.tag == .windows;
+        if (lib.isStaticLibrary() and (windows or target.result.os.tag == .linux)) {
+            const run = b.addRunArtifact(bundleTool(b, windows));
+        }
+    }
+}
 `
 const clipboard = `extern "c" fn pthread_mach_thread_np(thread: std.c.pthread_t) std.c.mach_port_t;
 extern "c" fn pthread_tryjoin_np(thread: std.Thread.Handle, result: ?*?*anyopaque) c_int;
@@ -108,7 +116,10 @@ describe("OpenTUI Android build patch", () => {
 
     const first = await readFile(file, "utf8")
     expect(first.match(/defineCMacro\("_Nullable", ""\)/g)).toHaveLength(3)
-    expect(first.match(/opencode-termux-android-v6-target-libc/g)).toHaveLength(1)
+    expect(first.match(/opencode-termux-android-v7-shared-only/g)).toHaveLength(1)
+    expect(first).toContain(
+      "if (target.result.abi == .android and lib.isStaticLibrary()) continue;\n        const windows",
+    )
     expect(first).toContain("shared.setLibCFile(libc);")
     expect(first).toContain("static.setLibCFile(libc);")
     expect(first).toContain("if (target.result.abi == .android) {\n        // Zig translate-c rejects")
