@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 
@@ -43,6 +43,14 @@ fn addNativeAudioDependencies(b: *std.Build, module: *std.Build.Module, target: 
 fn createLibraries() [2]*std.Build.Step.Compile {
     return .{ shared, static };
 }
+fn buildTarget() void {
+    for (createLibraries(b, target, optimize, build_options, macos_sdk_path)) |lib| {
+        const windows = target.result.os.tag == .windows;
+        if (lib.isStaticLibrary() and (windows or target.result.os.tag == .linux)) {
+            const run = b.addRunArtifact(bundleTool(b, windows));
+        }
+    }
+}
 `
 const clipboard = `extern "c" fn pthread_mach_thread_np(thread: std.c.pthread_t) std.c.mach_port_t;
 extern "c" fn pthread_tryjoin_np(thread: std.Thread.Handle, result: ?*?*anyopaque) c_int;
@@ -74,6 +82,33 @@ afterEach(async () => {
 })
 
 describe("OpenTUI Android build patch", () => {
+  test("selects Zig from the native source manifest before the Android build", async () => {
+    const root = await fixtureDirectory()
+    const tool = path.join(root, "packages/cli/script/opentui-android.ts")
+    const core = path.join(root, "packages/cli/node_modules/@opentui/core")
+    const native = path.join(root, "source/packages/native")
+    const output = path.join(root, "output")
+    await Promise.all([path.dirname(tool), core, native].map((dir) => mkdir(dir, { recursive: true })))
+    await copyFile(script, tool)
+    await writeFile(path.join(core, "package.json"), JSON.stringify({ version: "0.9.13" }))
+
+    for (const version of ["0.17.0", "0.17.1", "latest"]) {
+      await writeFile(path.join(native, "build.zig.zon"), `.{\n    .minimum_zig_version = "${version}",\n}\n`)
+      await writeFile(output, "")
+      const result = Bun.spawnSync([process.execPath, tool, "--prepare"], {
+        cwd: root,
+        env: { ...process.env, OPENTUI_SOURCE_DIR: path.join(root, "source"), GITHUB_OUTPUT: output },
+      })
+      if (version === "latest") {
+        expect(result.exitCode).not.toBe(0)
+        expect(await readFile(output, "utf8")).toBe("")
+      } else {
+        expect(result.exitCode).toBe(0)
+        expect(await readFile(output, "utf8")).toBe(`source_dir=${path.join(root, "source")}\nzig_version=${version}\n`)
+      }
+    }
+  })
+
   test("adds Android translation compatibility once", async () => {
     const file = await fixture(upstream)
     const host = await fixture(clipboard)
@@ -81,7 +116,10 @@ describe("OpenTUI Android build patch", () => {
 
     const first = await readFile(file, "utf8")
     expect(first.match(/defineCMacro\("_Nullable", ""\)/g)).toHaveLength(3)
-    expect(first.match(/opencode-termux-android-v6-target-libc/g)).toHaveLength(1)
+    expect(first.match(/opencode-termux-android-v7-shared-only/g)).toHaveLength(1)
+    expect(first).toContain(
+      "if (target.result.abi == .android and lib.isStaticLibrary()) continue;\n        const windows",
+    )
     expect(first).toContain("shared.setLibCFile(libc);")
     expect(first).toContain("static.setLibCFile(libc);")
     expect(first).toContain("if (target.result.abi == .android) {\n        // Zig translate-c rejects")
