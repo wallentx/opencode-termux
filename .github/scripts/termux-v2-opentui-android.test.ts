@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
+import { runInNewContext } from "node:vm"
 
 const directories: string[] = []
 const script = path.join(import.meta.dirname, "termux-v2-opentui-android.ts")
@@ -77,6 +78,34 @@ async function resolveNativeLibraryPath() {
 }
 `
 
+// Exercise the actual patched pointer expressions without dereferencing a
+// synthetic address on CI hosts whose allocator never returns tagged pointers.
+const pointerBridge = `const POINTER_NEGATIVE = "negative", POINTER_UNSAFE = "unsafe";
+function toSafeNumberPointer(pointer) {
+  if (pointer < 0n) throw new Error(POINTER_NEGATIVE);
+  if (pointer > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error(POINTER_UNSAFE);
+  }
+  return Number(pointer);
+}
+function toBunPointer2(pointer) {
+  return typeof pointer === "bigint" ? Number(pointer) : pointer;
+}
+const pointerSize = 8, isBun2 = true;
+let unpack;
+unpack = (view, off) => view.getUint32(off, true) + view.getUint32(off + 4, true) * 4294967296;
+const pointerUnpacker = unpack;
+var foreignMemoryPointerUnpacker = pointerSize === 8 && isBun2 ? (view, off) => Number(view.getBigUint64(off, true)) : pointerUnpacker;
+function primitiveGetterSource(target) {
+  return \`view.getUint32(\${target}, true) + view.getUint32(\${target} + 4, true) * 0x100000000\`;
+}
+function markdownGetSource(context, bytes, toArrayBuffer) {
+  const start = 0, to = 1;
+  return toArrayBuffer(Number(bytes[0]), start, to - start);
+}
+const toPointer = toSafeNumberPointer;
+`
+
 afterEach(async () => {
   await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })))
 })
@@ -145,7 +174,32 @@ describe("OpenTUI Android build patch", () => {
     const directory = await fixtureDirectory()
     const file = path.join(directory, "chunk.js")
     await writeFile(file, runtime)
+    const bridge = path.join(directory, "chunk-bun-ffi.js")
+    await writeFile(bridge, pointerBridge)
     expect(await patchRuntime(directory)).toEqual({ code: 0, stderr: "" })
+    const patched = await readFile(bridge, "utf8")
+    const tagged = 0xb400000000012351n
+    for (const input of [0n, 42n, BigInt(Number.MAX_SAFE_INTEGER), tagged, 0xffffffffffffffffn]) {
+      const view = new DataView(new ArrayBuffer(8))
+      view.setBigUint64(0, input, true)
+      const results = runInNewContext(
+        patched +
+          `\n[toPointer(input), toBunPointer2(input), unpack(view, 0), foreignMemoryPointerUnpacker(view, 0),
+        new Function("view", "return " + primitiveGetterSource("0"))(view), markdownGetSource(null, [input], p => p)]`,
+        { process: { platform: "android", arch: "arm64" }, input, view },
+      )
+      const expected = input <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(input) : input
+      expect(Array.from(results)).toEqual(Array(6).fill(expected))
+    }
+    for (const [platform, input] of [
+      ["android", -1n],
+      ["android", 1n << 64n],
+      ["linux", tagged],
+    ] as const) {
+      expect(() =>
+        runInNewContext(patched + "\ntoPointer(input)", { process: { platform, arch: "arm64" }, input }),
+      ).toThrow()
+    }
 
     const first = await readFile(file, "utf8")
     expect(first).toContain(`android: "libopentui.so"`)
@@ -153,6 +207,7 @@ describe("OpenTUI Android build patch", () => {
 
     expect(await patchRuntime(directory)).toEqual({ code: 0, stderr: "" })
     expect(await readFile(file, "utf8")).toBe(first)
+    expect(await readFile(bridge, "utf8")).toBe(patched)
   })
 })
 
