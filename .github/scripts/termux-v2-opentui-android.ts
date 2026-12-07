@@ -149,6 +149,7 @@ async function fetchSource() {
 function patchOpenTUIRuntime(directory: string) {
   let descriptorFound = false
   let loaderFound = false
+  let pointerBridgeFound = false
   for (const file of fs.readdirSync(directory)) {
     if (!file.endsWith(".js")) continue
 
@@ -160,19 +161,79 @@ function patchOpenTUIRuntime(directory: string) {
           `var NATIVE_FILE_NAMES = {\n  darwin:`,
           `var NATIVE_FILE_NAMES = {\n  android: "libopentui.so",\n  darwin:`,
         )
-    const patched = withDescriptor.includes("./android-arm64/index.bun.js")
+    const withLoader = withDescriptor.includes("./android-arm64/index.bun.js")
       ? withDescriptor
       : withDescriptor.replace(
           `  if (process.platform === "darwin") {`,
           `  if (process.platform === "android" && process.arch === "arm64") {\n    return (await import("./android-arm64/index.bun.js")).default;\n  }\n  if (process.platform === "darwin") {`,
         )
+    const pointerBridge = file.startsWith("chunk-bun-") && withLoader.includes("function toSafeNumberPointer(pointer)")
+    const patched = pointerBridge ? patchBunPointers(withLoader) : withLoader
+    pointerBridgeFound ||= pointerBridge
     descriptorFound ||= patched.includes(`android: "libopentui.so"`)
     loaderFound ||= patched.includes("./android-arm64/index.bun.js")
     if (patched !== original) fs.writeFileSync(target, patched)
   }
 
-  if (!descriptorFound || !loaderFound)
-    throw new Error(`Did not patch @opentui/core Android runtime: descriptor=${descriptorFound}, loader=${loaderFound}`)
+  if (!descriptorFound || !loaderFound || !pointerBridgeFound)
+    throw new Error(
+      `Did not patch @opentui/core Android runtime: descriptor=${descriptorFound}, loader=${loaderFound}, pointers=${pointerBridgeFound}`,
+    )
+}
+
+// Android heap pointers can carry a top-byte tag. Bun accepts the original
+// uint64 BigInt for both FFI arguments and toArrayBuffer. Preserve the existing
+// Number representation for low addresses, including null pointer fields.
+function patchBunPointers(source: string) {
+  function replace(before: string, after: string) {
+    // Some replacements retain the original expression for other platforms.
+    // An already-patched site is valid only if it is the sole site in the chunk.
+    const sites = source.split(after)
+    if (sites.length === 2 && !sites.join("").includes(before)) return
+    if (sites.length !== 1 || source.split(before).length !== 2) {
+      throw new Error(`Unsupported OpenTUI Bun pointer bridge: ${before}`)
+    }
+    source = source.replace(before, () => after)
+  }
+
+  replace(
+    "function toSafeNumberPointer(pointer) {",
+    'var termuxTaggedPointers = process.platform === "android" && process.arch === "arm64";\nfunction toSafeNumberPointer(pointer) {',
+  )
+  replace(
+    "  if (pointer > BigInt(Number.MAX_SAFE_INTEGER)) {\n    throw new Error(POINTER_UNSAFE);",
+    "  if (pointer > BigInt(Number.MAX_SAFE_INTEGER)) {\n    if (termuxTaggedPointers && pointer <= 0xffffffffffffffffn) return pointer;\n    throw new Error(POINTER_UNSAFE);",
+  )
+
+  // bun-ffi-structs has its own pointer conversion and struct readers.
+  replace(
+    'return typeof pointer === "bigint" ? Number(pointer) : pointer;',
+    'return typeof pointer === "bigint" ? (termuxTaggedPointers ? toSafeNumberPointer(pointer) : Number(pointer)) : pointer;',
+  )
+  const readPointer = "view.getUint32(off, true) + view.getUint32(off + 4, true) * 4294967296"
+  replace(
+    `unpack = (view, off) => ${readPointer};`,
+    `unpack = termuxTaggedPointers ? (view, off) => toSafeNumberPointer(view.getBigUint64(off, true)) : (view, off) => ${readPointer};`,
+  )
+  replace(
+    "foreignMemoryPointerUnpacker = pointerSize === 8 && isBun2 ?",
+    "foreignMemoryPointerUnpacker = pointerSize === 8 && isBun2 && !termuxTaggedPointers ?",
+  )
+
+  // The optimized unpacker emits a function via new Function, which cannot
+  // capture the module's conversion helper. Branch on the high 32 bits there.
+  const generatedRead = "view.getUint32(${target}, true) + view.getUint32(${target} + 4, true) * 0x100000000"
+  replace(
+    `return \`${generatedRead}\`;`,
+    `if (termuxTaggedPointers) return \`(view.getUint32(\${target} + 4, true) > 0x1fffff ? view.getBigUint64(\${target}, true) : ${generatedRead})\`;\n        return \`${generatedRead}\`;`,
+  )
+  if (source.includes("markdownGetSource(context,")) {
+    replace(
+      "toArrayBuffer(Number(bytes[0]), start, to - start)",
+      "toArrayBuffer(termuxTaggedPointers ? toPointer(bytes[0]) : Number(bytes[0]), start, to - start)",
+    )
+  }
+  return source
 }
 
 function androidNdk() {
