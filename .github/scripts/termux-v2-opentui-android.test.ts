@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test"
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 
@@ -74,6 +74,33 @@ afterEach(async () => {
 })
 
 describe("OpenTUI Android build patch", () => {
+  test("selects Zig from the native source manifest before the Android build", async () => {
+    const root = await fixtureDirectory()
+    const tool = path.join(root, "packages/cli/script/opentui-android.ts")
+    const core = path.join(root, "packages/cli/node_modules/@opentui/core")
+    const native = path.join(root, "source/packages/native")
+    const output = path.join(root, "output")
+    await Promise.all([path.dirname(tool), core, native].map((dir) => mkdir(dir, { recursive: true })))
+    await copyFile(script, tool)
+    await writeFile(path.join(core, "package.json"), JSON.stringify({ version: "0.9.13" }))
+
+    for (const version of ["0.17.0", "0.17.1", "latest"]) {
+      await writeFile(path.join(native, "build.zig.zon"), `.{\n    .minimum_zig_version = "${version}",\n}\n`)
+      await writeFile(output, "")
+      const result = Bun.spawnSync([process.execPath, tool, "--prepare"], {
+        cwd: root,
+        env: { ...process.env, OPENTUI_SOURCE_DIR: path.join(root, "source"), GITHUB_OUTPUT: output },
+      })
+      if (version === "latest") {
+        expect(result.exitCode).not.toBe(0)
+        expect(await readFile(output, "utf8")).toBe("")
+      } else {
+        expect(result.exitCode).toBe(0)
+        expect(await readFile(output, "utf8")).toBe(`source_dir=${path.join(root, "source")}\nzig_version=${version}\n`)
+      }
+    }
+  })
+
   test("adds Android translation compatibility once", async () => {
     const file = await fixture(upstream)
     const host = await fixture(clipboard)

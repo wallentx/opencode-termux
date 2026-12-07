@@ -22,32 +22,23 @@ if (process.argv[2] === "--runtime-only") {
 const { $ } = await import("bun")
 const dir = path.resolve(import.meta.dirname, "..")
 const root = path.resolve(dir, "../..")
-const pkg = await Bun.file(path.join(dir, "package.json")).json()
-const top = await Bun.file(path.join(root, "package.json")).json()
-const dependency = pkg.dependencies["@opentui/core"]
-const version = dependency === "catalog:" ? top.workspaces.catalog["@opentui/core"] : dependency
-
-if (!version || version.includes(":")) throw new Error(`Cannot resolve @opentui/core version from ${dependency}`)
-
 const core = [path.join(dir, "node_modules/@opentui/core"), path.join(root, "node_modules/@opentui/core")].find(
   fs.existsSync,
 )
 if (!core) throw new Error("Cannot find installed @opentui/core")
-
-const metadata = JSON.parse((await $`npm view @opentui/core@${version} gitHead --json`.text()).trim())
-const head = Array.isArray(metadata) && metadata.length === 1 ? metadata[0] : metadata
-if (typeof head !== "string" || !/^[0-9a-f]{40}$/.test(head)) {
-  throw new Error(`Cannot resolve @opentui/core@${version} gitHead`)
-}
+const version = (await Bun.file(path.join(core, "package.json")).json()).version
 
 const tmp = process.env.RUNNER_TEMP ?? process.env.TMPDIR ?? os.tmpdir()
-const source = path.join(tmp, `opentui-v2-${version}-${head.slice(0, 12)}-${OPENTUI_ANDROID_PATCH}`)
-if (!fs.existsSync(path.join(source, "packages/native/build.zig"))) {
-  fs.mkdirSync(source, { recursive: true })
-  await $`git init`.cwd(source)
-  await $`git remote add origin https://github.com/anomalyco/opentui`.cwd(source)
-  await $`git fetch --depth 1 origin ${head}`.cwd(source)
-  await $`git checkout --detach FETCH_HEAD`.cwd(source)
+const source = process.env.OPENTUI_SOURCE_DIR || (await fetchSource())
+
+if (process.argv[2] === "--prepare") {
+  const manifest = await Bun.file(path.join(source, "packages/native/build.zig.zon")).text()
+  const pins = [...manifest.matchAll(/^\s*\.minimum_zig_version\s*=\s*"(\d+\.\d+\.\d+)",\s*$/gm)]
+  if (pins.length !== 1) throw new Error(`Expected one exact Zig version in @opentui/core@${version}'s native manifest`)
+  if (!process.env.GITHUB_OUTPUT) throw new Error("Expected GITHUB_OUTPUT during CI preparation")
+  fs.appendFileSync(process.env.GITHUB_OUTPUT, `source_dir=${source}\nzig_version=${pins[0][1]}\n`)
+  console.log(`OpenTUI ${version} requires Zig ${pins[0][1]}`)
+  process.exit(0)
 }
 
 const ndk = androidNdk()
@@ -137,6 +128,23 @@ const license = path.join(source, "LICENSE")
 if (fs.existsSync(license)) fs.copyFileSync(license, path.join(native, "LICENSE"))
 
 patchOpenTUIRuntime(core)
+
+async function fetchSource() {
+  const metadata = JSON.parse((await $`npm view @opentui/core@${version} gitHead --json`.text()).trim())
+  const head = Array.isArray(metadata) && metadata.length === 1 ? metadata[0] : metadata
+  if (typeof head !== "string" || !/^[0-9a-f]{40}$/.test(head)) {
+    throw new Error(`Cannot resolve @opentui/core@${version} gitHead`)
+  }
+  const checkout = path.join(tmp, `opentui-v2-${version}-${head.slice(0, 12)}-${OPENTUI_ANDROID_PATCH}`)
+  if (!fs.existsSync(path.join(checkout, "packages/native/build.zig"))) {
+    fs.mkdirSync(checkout, { recursive: true })
+    await $`git init`.cwd(checkout)
+    await $`git remote add origin https://github.com/anomalyco/opentui`.cwd(checkout)
+    await $`git fetch --depth 1 origin ${head}`.cwd(checkout)
+    await $`git checkout --detach FETCH_HEAD`.cwd(checkout)
+  }
+  return checkout
+}
 
 function patchOpenTUIRuntime(directory: string) {
   let descriptorFound = false
