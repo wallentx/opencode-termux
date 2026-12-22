@@ -80,8 +80,8 @@ runs:
         rustup target add wasm32-unknown-unknown
         cargo install wasm-bindgen-cli --version "=$bindgen" --locked --force
 
-        # Reclaim the Rust intermediates before compiling Bun on the same runner.
-        CARGO_TARGET_DIR="$(mktemp -d "$RUNNER_TEMP/rune-web.XXXXXX")"
+        # Cargo writes the CACHEDIR.TAG required by cargo clean only when it creates the directory.
+        CARGO_TARGET_DIR="$(mktemp -d "$RUNNER_TEMP/rune-web.XXXXXX")/target"
         export CARGO_TARGET_DIR
         pwsh -NoProfile -File scripts/web.ps1 -NoServe
         for asset in index.html boot.js app.js app_bg.wasm; do
