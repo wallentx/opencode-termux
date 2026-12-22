@@ -46,13 +46,51 @@ runs:
       run: |
         set -euo pipefail
         cd "$SOURCE_DIR/packages/cli"
-        bun test ../../../.github/scripts/termux-v2-opentui-android.test.ts
+        bun test ../../../.github/scripts/termux-v2-opentui-android.test.ts ../../../.github/scripts/termux-v2-pty.test.ts
 
     - name: Patch V2 Android build
       shell: bash
       env:
         SOURCE_DIR: ${{ inputs.source-dir }}
       run: bun .github/scripts/termux-patch-v2-build.ts "$SOURCE_DIR"
+
+    - name: Build Rune Web for the embedded CLI
+      shell: bash
+      env:
+        SOURCE_DIR: ${{ inputs.source-dir }}
+        OPENCODE_CHANNEL: latest
+        OPENCODE_VERSION: ${{ inputs.version }}
+        CARGO_INCREMENTAL: "0"
+      run: |
+        set -euo pipefail
+        cd "$SOURCE_DIR"
+        # Earlier V2 tags run their own Vite build inside buildAppArchive.
+        if ! grep -Fq OPENCODE_WEB_DIR packages/cli/script/app-assets.ts; then
+          exit 0
+        fi
+
+        cd packages/desktop
+        test -f scripts/web.ps1
+        bindgen="$(sed -n '/^name = "wasm-bindgen"$/ { n; s/^version = "\([0-9.]*\)"$/\1/p; }' Cargo.lock)"
+        if [[ ! "$bindgen" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "::error::Expected one wasm-bindgen version in packages/desktop/Cargo.lock"
+          exit 1
+        fi
+        rustup toolchain install
+        rustup target add wasm32-unknown-unknown
+        cargo install wasm-bindgen-cli --version "=$bindgen" --locked --force
+
+        # Cargo writes the CACHEDIR.TAG required by cargo clean only when it creates the directory.
+        CARGO_TARGET_DIR="$(mktemp -d "$RUNNER_TEMP/rune-web.XXXXXX")/target"
+        export CARGO_TARGET_DIR
+        pwsh -NoProfile -File scripts/web.ps1 -NoServe
+        for asset in index.html boot.js app.js app_bg.wasm; do
+          if [[ ! -s "target/web/$asset" ]]; then
+            echo "::error::Rune Web build did not produce target/web/$asset"
+            exit 1
+          fi
+        done
+        cargo clean --target-dir "$CARGO_TARGET_DIR"
 
     - name: Read Zig version from the pinned OpenTUI source
       id: opentui

@@ -75,6 +75,10 @@ jobs:
         fi
         python3 .github/scripts/termux-verify-android-archive.py "$archive"
 
+        if [[ "$OPENCODE_GENERATION" == "v2" ]]; then
+          cp .github/scripts/termux-v2-pty-smoke.mjs "$DOWNLOAD_DIR/"
+        fi
+
         if [[ "$OPENCODE_GENERATION" == "v1" ]]; then
           {
             for package in core keymap solid
@@ -169,6 +173,7 @@ jobs:
         }
 
         if [[ "$OPENCODE_GENERATION" == "v2" ]]; then
+          BUN_BE_BUN=1 timeout -k 3s 45s "$binary" ../termux-smoke-artifact/termux-v2-pty-smoke.mjs "$binary"
           smoke_tui default
           smoke_tui mini mini --demo
           exit 0
